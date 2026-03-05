@@ -1,0 +1,30 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Virtual environments
+.venv/
+venv/
+
+# Local browser profile / selenium state
+.chrome_profile/
+
+# Cached HTML schedules (can be regenerated)
+html_cache/
+
+# Debug dumps / artifacts
+final_files/
+*debug*.html
+response*.html
+headers_*
+payload_*
+playload_*
+some_else
+
+# OS
+.DS_Store
