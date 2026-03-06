@@ -94,12 +94,23 @@ def _compute_free_intervals_for_classroom(
     selenium_client: SeleniumISUScheduleClient,
     html_cache_dir: Optional[Path],
 ) -> Optional[List[Dict]]:
-    html = selenium_client.fetch_schedule_html(classroom.id)
-
+    cache_path: Optional[Path] = None
     if html_cache_dir is not None:
         html_cache_dir.mkdir(parents=True, exist_ok=True)
         safe_id = _safe_filename_component(classroom.id)
-        (html_cache_dir / f"schedule_{safe_id}.html").write_text(html, encoding="utf-8")
+        cache_path = html_cache_dir / f"schedule_{safe_id}.html"
+
+    try:
+        html = selenium_client.fetch_schedule_html(classroom.id)
+    except Exception:
+        # Fallback: if Selenium failed (e.g. select2 found nothing), try cached HTML.
+        if cache_path is not None and cache_path.exists():
+            html = cache_path.read_text(encoding="utf-8", errors="replace")
+        else:
+            raise
+
+    if cache_path is not None:
+        cache_path.write_text(html, encoding="utf-8")
 
     lessons = parse_lesson_times(html, date=date_str)
     if lessons is None:
@@ -236,6 +247,7 @@ def main() -> None:
     free_by_id: Dict[str, List[Dict]] = {}
     failed_parse: List[Classroom] = []
     failed_cache_write: List[Classroom] = []
+    fetch_errors: List[Tuple[Classroom, str]] = []
 
     client = SeleniumISUScheduleClient(selenium_options)
     try:
@@ -259,6 +271,9 @@ def main() -> None:
             except OSError:
                 # Cache write failure or other filesystem issue
                 failed_cache_write.append(classroom)
+                free_intervals = None
+            except Exception as e:
+                fetch_errors.append((classroom, str(e)))
                 free_intervals = None
 
             if free_intervals is None:
@@ -284,6 +299,11 @@ def main() -> None:
             + ", ".join(f"{c.id}" for c in failed_parse)
             + (". Проверь HTML в кеше." if cache_dir_path else ".")
         )
+
+    if fetch_errors:
+        with st.expander("Ошибки Selenium (подробно)"):
+            for classroom, err in fetch_errors:
+                st.write(f"{classroom.id} — {err}")
 
     # Filter: show only classrooms that have at least one continuous free interval > 30 minutes.
     visible_classrooms = [

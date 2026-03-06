@@ -244,12 +244,27 @@ def check_auditory_free_time(
     """
     logger.info(f"Проверка аудитории {auditory_name} (ID: {auditory_id}) на {date} {start_time}-{end_time}")
     
-    html = selenium_client.fetch_schedule_html(auditory_id)
-
-    if html and html_cache_dir is not None:
+    cache_path: Optional[Path] = None
+    if html_cache_dir is not None:
         html_cache_dir.mkdir(parents=True, exist_ok=True)
         safe_id = _safe_filename_component(auditory_id)
-        (html_cache_dir / f"schedule_{safe_id}.html").write_text(html, encoding="utf-8")
+        cache_path = html_cache_dir / f"schedule_{safe_id}.html"
+
+    try:
+        html = selenium_client.fetch_schedule_html(auditory_id)
+    except Exception as e:
+        if cache_path is not None and cache_path.exists():
+            logger.warning(
+                f"Selenium не смог получить HTML для {auditory_id} ({e}). "
+                f"Использую кэш: {cache_path}"
+            )
+            html = cache_path.read_text(encoding="utf-8", errors="replace")
+        else:
+            logger.warning(f"Selenium не смог получить HTML для {auditory_id}: {e}")
+            return []
+
+    if html and cache_path is not None:
+        cache_path.write_text(html, encoding="utf-8")
 
     if not html:
         return []

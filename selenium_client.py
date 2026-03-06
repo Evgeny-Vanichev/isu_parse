@@ -141,17 +141,46 @@ class SeleniumISUScheduleClient:
             timeout=20,
         )
 
-        # 2) Ввести текст поиска
-        self._send_keys_first(
-            selectors=[
-                (By.CSS_SELECTOR, "input.select2-input"),
-                (By.CSS_SELECTOR, "input.select2-search__field"),
-                (By.XPATH, "//input[contains(@class,'select2-input')]"),
-                (By.XPATH, "//input[contains(@class,'select2-search__field')]"),
-            ],
-            keys=query,
-            timeout=20,
-        )
+        # 2) Ввести текст поиска.
+        # У select2 часто есть гонка: `select2-no-results` может появиться на мгновение
+        # до прихода AJAX-ответа. Поэтому no-results нельзя трактовать как окончательный результат сразу.
+        input_el = None
+        last_err: Optional[Exception] = None
+        for by, sel in [
+            (By.CSS_SELECTOR, "input.select2-input"),
+            (By.CSS_SELECTOR, "input.select2-search__field"),
+            (By.XPATH, "//input[contains(@class,'select2-input')]"),
+            (By.XPATH, "//input[contains(@class,'select2-search__field')]"),
+        ]:
+            try:
+                input_el = self._wait(20).until(EC.visibility_of_element_located((by, sel)))
+                break
+            except Exception as e:
+                last_err = e
+
+        if input_el is None:
+            raise RuntimeError("Select2 search input not found after opening dropdown") from last_err
+
+        try:
+            input_el.click()
+        except Exception:
+            pass
+
+        # Надёжная очистка (clear() в select2 иногда не работает)
+        try:
+            input_el.send_keys(Keys.COMMAND, "a")
+            input_el.send_keys(Keys.BACKSPACE)
+        except Exception:
+            try:
+                input_el.send_keys(Keys.CONTROL, "a")
+                input_el.send_keys(Keys.BACKSPACE)
+            except Exception:
+                try:
+                    input_el.clear()
+                except Exception:
+                    pass
+
+        input_el.send_keys(query)
 
         # 3) Дождаться появления результатов и выбрать подходящий
         try:
@@ -161,15 +190,45 @@ class SeleniumISUScheduleClient:
                     EC.presence_of_element_located((By.CSS_SELECTOR, "li.select2-no-results")),
                 )
             )
-        except TimeoutException:
-            raise RuntimeError("Select2 did not show results in time")
+        except TimeoutException as e:
+            raise RuntimeError("Select2 did not show results in time") from e
 
-        no_results = self.driver.find_elements(By.CSS_SELECTOR, "li.select2-no-results")
-        if any(el.is_displayed() for el in no_results):
-            raise RuntimeError(f"Nothing found in select2 for query: {query}")
+        def _visible_selectables(drv) -> int:
+            try:
+                return sum(
+                    1
+                    for el in drv.find_elements(By.CSS_SELECTOR, "li.select2-result-selectable")
+                    if el.is_displayed()
+                )
+            except Exception:
+                return 0
+
+        def _no_results_visible(drv) -> bool:
+            try:
+                return any(el.is_displayed() for el in drv.find_elements(By.CSS_SELECTOR, "li.select2-no-results"))
+            except Exception:
+                return False
+
+        if _no_results_visible(self.driver) and _visible_selectables(self.driver) == 0:
+            # даём шанс AJAX-результатам прийти
+            try:
+                self._wait(3).until(lambda d: _visible_selectables(d) > 0)
+            except TimeoutException:
+                current_url = ""
+                try:
+                    current_url = self.driver.current_url
+                except Exception:
+                    current_url = ""
+                raise RuntimeError(
+                    f"Nothing found in select2 for query: {query}. (url={current_url or 'unknown'})"
+                )
 
         # Пытаемся кликнуть по результату, который содержит введённую строку
-        candidates = self.driver.find_elements(By.CSS_SELECTOR, "li.select2-result-selectable")
+        candidates = [
+            el
+            for el in self.driver.find_elements(By.CSS_SELECTOR, "li.select2-result-selectable")
+            if getattr(el, "is_displayed", lambda: True)()
+        ]
         if not candidates:
             raise RuntimeError(f"No selectable results in select2 for query: {query}")
 
