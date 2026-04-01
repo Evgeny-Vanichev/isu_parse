@@ -2,7 +2,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Optional
+from typing import Optional, List, Dict
+import time
 
 from selenium import webdriver
 from selenium.common.exceptions import (
@@ -182,6 +183,9 @@ class SeleniumISUScheduleClient:
 
         input_el.send_keys(query)
 
+        # Подождать чтобы фильтр обработал запрос
+        time.sleep(2)
+
         # 3) Дождаться появления результатов и выбрать подходящий
         try:
             self._wait(20).until(
@@ -306,3 +310,57 @@ class SeleniumISUScheduleClient:
             pass
 
         return self.driver.page_source
+
+    def fetch_schedule_html_batch(self, auditories: List[str], num_tabs: int = 5) -> List[Dict[str, str]]:
+        """Обработать множество аудиторий параллельно через несколько вкладок."""
+        results: List[Dict[str, str]] = []
+        
+        # Открыть дополнительные вкладки
+        for _ in range(num_tabs - 1):
+            self.driver.execute_script("window.open('');")
+        
+        # Получить список всех окон и загрузить страницу в каждой
+        windows = self.driver.window_handles
+        for window in windows[1:]:  # [1:] потому что первая уже загружена
+            self.driver.switch_to.window(window)
+            self.driver.get(self.options.url)
+            self._wait().until(EC.presence_of_element_located((By.ID, "wwvFlowForm")))
+        
+        # Распределить аудитории по вкладкам и обработать их
+        for i, auditory in enumerate(auditories):
+            tab_index = i % len(windows)
+            self.driver.switch_to.window(windows[tab_index])
+            
+            try:
+                # Убедиться что форма есть
+                self._wait().until(EC.presence_of_element_located((By.ID, "wwvFlowForm")))
+                self._ensure_auditory_mode()
+                self._select2_choose(auditory)
+                self._close_select2_if_open()
+
+                # Нажать "Найти"
+                self._click_first(
+                    selectors=[
+                        (By.XPATH, "//form[@id='wwvFlowForm']//button[contains(., 'Найти')]"),
+                        (By.XPATH, "//button[contains(., 'Найти')]"),
+                    ],
+                    timeout=20,
+                )
+
+                # Дождаться результата
+                try:
+                    self._wait().until(
+                        EC.any_of(
+                            EC.presence_of_element_located((By.ID, "report_AUDITORY")),
+                            EC.presence_of_element_located((By.CSS_SELECTOR, "tr.report_column")),
+                        )
+                    )
+                except TimeoutException:
+                    pass
+
+                html = self.driver.page_source
+                results.append({"id": auditory, "html": html})
+            except Exception as e:
+                results.append({"id": auditory, "html": "", "error": str(e)})
+        
+        return results

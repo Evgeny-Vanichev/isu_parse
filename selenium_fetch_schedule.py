@@ -2,9 +2,10 @@
 import argparse
 import os
 import sys
+import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Optional
+from typing import Optional, Iterator, Callable, Any
 
 from selenium import webdriver
 from selenium.common.exceptions import TimeoutException, NoSuchElementException
@@ -106,8 +107,114 @@ def _select2_choose_value(driver, value: str) -> None:
 
     if active_input is None:
         raise RuntimeError("Select2 search input not found after opening dropdown")
+    # Подождать чтобы фильтр обработал запрос
+    time.sleep(2)
 
     active_input.send_keys(Keys.ENTER)
+    
+
+
+def _process_single_auditory(
+    driver,
+    auditory: str,
+    out_dir: Path,
+    screenshot: bool,
+    wait_seconds: int,
+) -> FetchResult:
+    """Обработать одну аудиторию в открытой вкладке (формы и страница уже загружены)."""
+    # Убедиться что форма присутствует
+    _wait(driver, wait_seconds).until(EC.presence_of_element_located((By.ID, "wwvFlowForm")))
+    _wait(driver, wait_seconds).until(EC.presence_of_element_located((By.ID, "SCH_TYPE")))
+
+    _ensure_auditory_mode(driver)
+    _select2_choose_value(driver, auditory)
+
+    # Нажать "Найти"
+    _click_first(
+        driver,
+        selectors=[
+            (By.XPATH, "//form[@id='wwvFlowForm']//button[contains(., 'Найти')]"),
+            (By.XPATH, "//button[contains(., 'Найти')]"),
+        ],
+        timeout=20,
+    )
+
+    # Дождаться результата
+    try:
+        _wait(driver, wait_seconds).until(
+            EC.any_of(
+                EC.presence_of_element_located((By.ID, "report_AUDITORY")),
+                EC.presence_of_element_located((By.CSS_SELECTOR, "tr.report_column")),
+            )
+        )
+    except TimeoutException:
+        pass
+
+    html_path = out_dir / f"schedule_{auditory}.html"
+    html_path.write_text(driver.page_source, encoding="utf-8")
+
+    screenshot_path: Optional[Path] = None
+    if screenshot:
+        screenshot_path = out_dir / f"schedule_{auditory}.png"
+        driver.save_screenshot(str(screenshot_path))
+
+    return FetchResult(html_path=html_path, screenshot_path=screenshot_path)
+
+
+def fetch_schedule_html_batch(
+    *,
+    auditories: Iterator[str],
+    url: str,
+    out_dir: Path,
+    headless: bool,
+    screenshot: bool,
+    wait_seconds: int,
+    num_tabs: int = 5,
+) -> list[FetchResult]:
+    """Обработать множество аудиторий, открыв несколько параллельных вкладок."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    options = webdriver.ChromeOptions()
+    if headless:
+        options.add_argument("--headless=new")
+    options.add_argument("--window-size=1400,900")
+    options.add_argument("--disable-gpu")
+
+    driver = webdriver.Chrome(options=options)
+    results: list[FetchResult] = []
+
+    try:
+        # Открыть первую вкладку и перейти на страницу
+        driver.get(url)
+        _wait(driver, wait_seconds).until(EC.presence_of_element_located((By.ID, "wwvFlowForm")))
+        
+        # Открыть дополнительные вкладки и загрузить страницу в каждой
+        for _ in range(num_tabs - 1):
+            driver.execute_script("window.open('');")
+        
+        # Получить список всех окон и загрузить страницу в каждой
+        windows = driver.window_handles
+        for window in windows[1:]:  # [1:] потому что первая уже загружена
+            driver.switch_to.window(window)
+            driver.get(url)
+            _wait(driver, wait_seconds).until(EC.presence_of_element_located((By.ID, "wwvFlowForm")))
+        
+        # Распределить аудитории по вкладкам и обработать их
+        for i, auditory in enumerate(auditories):
+            tab_index = i % len(windows)
+            driver.switch_to.window(windows[tab_index])
+            
+            try:
+                result = _process_single_auditory(driver, auditory, out_dir, screenshot, wait_seconds)
+                results.append(result)
+                print(f"[selenium] Обработана аудитория {auditory} в вкладке {tab_index+1}")
+            except Exception as e:
+                print(f"[selenium] Ошибка при обработке {auditory}: {e}")
+        
+        return results
+    
+    finally:
+        driver.quit()
 
 
 def fetch_schedule_html(
@@ -120,6 +227,7 @@ def fetch_schedule_html(
     screenshot: bool,
     wait_seconds: int,
 ) -> FetchResult:
+    """Обработать одну аудиторию (старый интерфейс для совместимости)."""
     out_dir.mkdir(parents=True, exist_ok=True)
 
     options = webdriver.ChromeOptions()
@@ -183,7 +291,8 @@ def fetch_schedule_html(
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Fetch ISU auditory schedule HTML via Selenium (Chrome).")
-    parser.add_argument("--auditory", required=True, help="Auditory number, e.g. 2138")
+    parser.add_argument("--auditory", help="Single auditory number, e.g. 2138 (for single mode)")
+    parser.add_argument("--auditories-file", help="File with auditory numbers (one per line) for batch mode")
     parser.add_argument("--url", default=DEFAULT_PAGE_URL, help=f"Start page URL (default: {DEFAULT_PAGE_URL})")
     parser.add_argument("--out", default="selenium_out", help="Output directory")
     parser.add_argument("--headless", action="store_true", help="Run Chrome headless")
@@ -194,22 +303,52 @@ def main() -> int:
     )
     parser.add_argument("--no-screenshot", action="store_true", help="Do not save screenshot")
     parser.add_argument("--wait", type=int, default=40, help="Wait timeout seconds")
+    parser.add_argument("--num-tabs", type=int, default=5, help="Number of parallel tabs for batch mode")
 
     args = parser.parse_args()
 
-    result = fetch_schedule_html(
-        auditory=args.auditory,
-        url=args.url,
-        out_dir=Path(args.out),
-        headless=args.headless,
-        manual_login=not args.no_manual_login,
-        screenshot=not args.no_screenshot,
-        wait_seconds=args.wait,
-    )
-
-    print(f"[selenium] Saved HTML: {result.html_path}")
-    if result.screenshot_path:
-        print(f"[selenium] Saved screenshot: {result.screenshot_path}")
+    # Определить режим: single или batch
+    if args.auditory:
+        # Single mode - обработать одну аудиторию
+        result = fetch_schedule_html(
+            auditory=args.auditory,
+            url=args.url,
+            out_dir=Path(args.out),
+            headless=args.headless,
+            manual_login=not args.no_manual_login,
+            screenshot=not args.no_screenshot,
+            wait_seconds=args.wait,
+        )
+        print(f"[selenium] Saved HTML: {result.html_path}")
+        if result.screenshot_path:
+            print(f"[selenium] Saved screenshot: {result.screenshot_path}")
+    elif args.auditories_file:
+        # Batch mode - обработать множество аудиторий из файла
+        auditories_path = Path(args.auditories_file)
+        if not auditories_path.exists():
+            print(f"[selenium] Ошибка: файл {args.auditories_file} не найден")
+            return 1
+        
+        # Читаем аудитории из файла
+        auditories = (line.strip() for line in auditories_path.read_text().splitlines() if line.strip())
+        
+        results = fetch_schedule_html_batch(
+            auditories=auditories,
+            url=args.url,
+            out_dir=Path(args.out),
+            headless=args.headless,
+            screenshot=not args.no_screenshot,
+            wait_seconds=args.wait,
+            num_tabs=args.num_tabs,
+        )
+        
+        print(f"[selenium] Обработано {len(results)} аудиторий")
+        for result in results:
+            print(f"[selenium] Saved HTML: {result.html_path}")
+    else:
+        parser.print_help()
+        print("\n[selenium] Ошибка: укажите либо --auditory либо --auditories-file")
+        return 1
 
     return 0
 

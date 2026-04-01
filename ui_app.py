@@ -200,6 +200,7 @@ def main() -> None:
             "Не спрашивать ручной логин (нужны куки)", value=True
         )
         html_cache_dir = st.text_input("HTML cache dir", value="html_cache")
+        num_tabs = st.number_input("Количество параллельных вкладок", min_value=1, max_value=15, value=5)
 
         run_btn = st.button("Проверить", type="primary")
 
@@ -249,37 +250,58 @@ def main() -> None:
     failed_cache_write: List[Classroom] = []
     fetch_errors: List[Tuple[Classroom, str]] = []
 
+    # Подготовить список всех аудиторий для параллельной обработки
     client = SeleniumISUScheduleClient(selenium_options)
     try:
         client.start()
 
+        # Обработать аудитории параллельно через несколько вкладок
+        results = client.fetch_schedule_html_batch(
+            auditories=[c.id for c in classrooms],
+            num_tabs=num_tabs,
+        )
+        
+        # Распределить результаты по classroom объектам
+        results_by_id = {result["id"]: result for result in results}
+        
         progress = st.progress(0)
         status = st.empty()
-
+        
         for idx, classroom in enumerate(classrooms, start=1):
-            status.write(f"Проверяю {classroom.name} ({classroom.id})…")
+            status.write(f"Обрабатываю {classroom.name} ({classroom.id})…")
 
             try:
-                free_intervals = _compute_free_intervals_for_classroom(
-                    classroom=classroom,
-                    date_str=date_str,
-                    start_time=start_time,
-                    end_time=end_time,
-                    selenium_client=client,
-                    html_cache_dir=cache_dir_path,
-                )
+                # Получить HTML из результатов batch обработки
+                result = results_by_id.get(classroom.id, {})
+                html = result.get("html", "")
+                
+                if not html:
+                    raise Exception(f"HTML не получен для {classroom.id}")
+                
+                # Сохранить в кеш если нужно
+                cache_path: Optional[Path] = None
+                if cache_dir_path is not None:
+                    cache_dir_path.mkdir(parents=True, exist_ok=True)
+                    safe_id = _safe_filename_component(classroom.id)
+                    cache_path = cache_dir_path / f"schedule_{safe_id}.html"
+                    cache_path.write_text(html, encoding="utf-8")
+                
+                # Распарсить расписание
+                lessons = parse_lesson_times(html, date=date_str)
+                if lessons is None:
+                    raise Exception(f"Не удалось распарсить расписание для {classroom.id}")
+                
+                free_intervals = find_free_intervals(lessons, start_time, end_time)
+                if free_intervals is not None:
+                    free_by_id[classroom.id] = free_intervals
+                else:
+                    failed_parse.append(classroom)
+                    
             except OSError:
                 # Cache write failure or other filesystem issue
                 failed_cache_write.append(classroom)
-                free_intervals = None
             except Exception as e:
                 fetch_errors.append((classroom, str(e)))
-                free_intervals = None
-
-            if free_intervals is None:
-                failed_parse.append(classroom)
-            else:
-                free_by_id[classroom.id] = free_intervals
 
             progress.progress(idx / len(classrooms))
 
